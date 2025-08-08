@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+    <title>Mobile Ray Tracer • Touch Camera</title>
+    <style>
+        html,
+        body {
+            height: 100%;
+            margin: 0;
+            background: #0b0f14;
+            color: #cbd5e1;
+            font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, Noto Sans, sans-serif
+        }
+
+        #wrap {
+            position: fixed;
+            inset: 0;
+            display: grid;
+            place-items: center
+        }
+
+        canvas {
+            width: 100vw;
+            height: 100vh;
+            image-rendering: pixelated;
+            touch-action: none;
+        }
+
+        #hud {
+            position: fixed;
+            left: 10px;
+            top: 10px;
+            font-size: 12px;
+            line-height: 1.35;
+            background: rgba(0, 0, 0, .35);
+            padding: 8px 10px;
+            border-radius: 8px;
+            backdrop-filter: blur(4px)
+        }
+
+        #hud b {
+            color: #e2e8f0
+        }
+
+        #hint {
+            position: fixed;
+            bottom: 10px;
+            left: 10px;
+            right: 10px;
+            font-size: 12px;
+            color: #94a3b8;
+            background: linear-gradient(180deg, rgba(0, 0, 0, .2), rgba(0, 0, 0, .4));
+            padding: 8px 10px;
+            border-radius: 8px;
+            backdrop-filter: blur(4px)
+        }
+
+        a {
+            color: #a8e3ff;
+            text-decoration: none
+        }
+    </style>
+</head>
+
+<body>
+    <div id="wrap">
+        <canvas id="c"></canvas>
+    </div>
+    <div id="hud">
+        <div><b>FPS</b> <span id="fps">0</span> • <b>Scale</b> <span id="scale">1.0</span> • <b>FOV</b> <span
+                id="fov">65°</span></div>
+        <div><b>Cam</b> <span id="cam"></span></div>
+    </div>
+    <div id="hint">
+        1-finger drag = look around • 2-finger pinch = FOV • 2-finger vertical drag = dolly in/out • Double-tap = reset
+        view
+    </div>
+
+    <script>
+        const canvas = document.getElementById('c')
+        const ctx = canvas.getContext('2d', { alpha: false })
+
+        // ========= Utils =========
+        const clamp = (x, a, b) => x < a ? a : x > b ? b : x
+        const v3 = (x = 0, y = 0, z = 0) => ({ x, y, z })
+        const add = (a, b) => v3(a.x + b.x, a.y + b.y, a.z + b.z)
+        const sub = (a, b) => v3(a.x - b.x, a.y - b.y, a.z - b.z)
+        const mul = (a, s) => v3(a.x * s, a.y * s, a.z * s)
+        const dot = (a, b) => a.x * b.x + a.y * b.y + a.z * b.z
+        const cross = (a, b) => v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+        const len = a => Math.hypot(a.x, a.y, a.z)
+        const norm = a => { const l = len(a) || 1; return v3(a.x / l, a.y / l, a.z / l) }
+        const reflect = (I, N) => sub(I, mul(N, 2 * dot(I, N)))
+        const mix = (a, b, t) => a * (1 - t) + b * t
+
+        // ========= Camera =========
+        const camera = {
+            pos: v3(0, 1.2, 4),
+            yaw: 0,
+            pitch: 0,
+            fovDeg: 65,
+            get basis() {
+                const cy = Math.cos(this.yaw), sy = Math.sin(this.yaw)
+                const cp = Math.cos(this.pitch), sp = Math.sin(this.pitch)
+                const forward = v3(sy * cp, sp, -cy * cp)
+                const worldUp = v3(0, 1, 0)
+                const right = norm(cross(forward, worldUp))
+                const up = norm(cross(right, forward))
+                return { forward: norm(forward), right, up }
+            }
+        }
+
+        const lights = [
+            { type: 'dir', dir: norm(v3(-1, -1.25, -0.5)), color: v3(1, 1, 1), intensity: 0.9 },
+            { type: 'point', pos: v3(3, 4, 2), color: v3(1, .9, .8), intensity: 0.6 }
+        ]
+
+        const spheres = [
+            { c: v3(-1.2, 0.8, -1), r: 0.8, color: v3(0.9, 0.2, 0.25), refl: 0.35, spec: 60 },
+            { c: v3(1.3, 1.0, -2.2), r: 1.0, color: v3(0.2, 0.7, 0.9), refl: 0.5, spec: 120 },
+            { c: v3(0, 0.6, 0), r: 0.6, color: v3(0.95, 0.85, 0.2), refl: 0.15, spec: 30 }
+        ]
+
+        // Ground plane y=0
+        const plane = { n: v3(0, 1, 0), d: 0, colorA: v3(0.08, 0.08, 0.09), colorB: v3(0.13, 0.13, 0.14) }
+
+        function raySphere(ro, rd, s) {
+            const oc = sub(ro, s.c)
+            const b = dot(oc, rd)
+            const c = dot(oc, oc) - s.r * s.r
+            const h = b * b - c
+            if (h < 0) return null
+            const t = -b - Math.sqrt(h)
+            if (t > 1e-3) {
+                const p = add(ro, mul(rd, t))
+                const n = norm(sub(p, s.c))
+                return { t, p, n, mat: s }
+            }
+            const t2 = -b + Math.sqrt(h)
+            if (t2 > 1e-3) {
+                const p = add(ro, mul(rd, t2))
+                const n = norm(sub(p, s.c))
+                return { t: t2, p, n, mat: s }
+            }
+            return null
+        }
+
+        function rayPlane(ro, rd, pl) {
+            const denom = dot(pl.n, rd)
+            if (Math.abs(denom) < 1e-6) return null
+            const t = (pl.d - dot(pl.n, ro)) / denom
+            if (t <= 1e-3) return null
+            const p = add(ro, mul(rd, t))
+            // checker-ish floor
+            const s = 0.75
+            const cell = ((Math.floor(p.x / s) ^ Math.floor(p.z / s)) & 1) === 0
+            const base = cell ? pl.colorA : pl.colorB
+            return { t, p, n: pl.n, mat: { color: base, refl: 0.05, spec: 20 } }
+        }
+
+        function sceneIntersect(ro, rd) {
+            let hit = null
+            for (const s of spheres) {
+                const h = raySphere(ro, rd, s)
+                if (h && (!hit || h.t < hit.t)) hit = h
+            }
+            const hp = rayPlane(ro, rd, plane)
+            if (hp && (!hit || hp.t < hit.t)) hit = hp
+            return hit
+        }
+
+        function shadowed(p, L) {
+            const bias = 1e-3
+            const ro = add(p, mul(L, bias))
+            const h = sceneIntersect(ro, L)
+            return !!h
+        }
+
+        function shade(hit, ro, rd, depth) {
+            const { p, n, mat } = hit
+            let col = v3(0.02, 0.02, 0.025) // ambient
+            for (const L of lights) {
+                if (L.type === 'dir') {
+                    const l = mul(L.dir, -1)
+                    const ndotl = clamp(dot(n, l), 0, 1)
+                    if (ndotl > 0 && !shadowed(p, l)) {
+                        const diff = ndotl * L.intensity
+                        const h = norm(add(l, mul(rd, -1)))
+                        const spec = Math.pow(clamp(dot(n, h), 0, 1), mat.spec || 40) * 0.5
+                        col = add(col, mulVec(mat.color, L.color, diff))
+                        col = add(col, mul(L.color, spec))
+                    }
+                } else if (L.type === 'point') {
+                    const toL = sub(L.pos, p)
+                    const dist2 = Math.max(1e-3, dot(toL, toL))
+                    const l = norm(toL)
+                    const att = L.intensity / (1 + 0.08 * Math.sqrt(dist2) + 0.02 * dist2)
+                    const ndotl = clamp(dot(n, l), 0, 1)
+                    if (ndotl > 0 && !shadowed(p, l)) {
+                        const diff = ndotl * att
+                        const r = reflect(mul(l, -1), n)
+                        const spec = Math.pow(clamp(dot(r, mul(rd, -1)), 0, 1), mat.spec || 40) * 0.5
+                        col = add(col, mulVec(mat.color, L.color, diff))
+                        col = add(col, mul(L.color, spec))
+                    }
+                }
+            }
+            // Reflection (one bounce)
+            const refl = mat.refl || 0
+            if (refl > 0 && depth < 1) {
+                const rdir = reflect(rd, n)
+                const rcol = trace(add(p, mul(n, 1e-3)), rdir, depth + 1)
+                col = add(mul(col, 1 - refl), mul(rcol, refl))
+            }
+            return col
+        }
+
+        function mulVec(a, b, s = 1) {
+            return v3(a.x * b.x * s, a.y * b.y * s, a.z * b.z * s)
+        }
+
+        function tonemap(x) {
+            // simple filmic-ish
+            const a = x * 1.2
+            return a / (1 + a)
+        }
+
+        function toRGB(col) {
+            return [
+                Math.floor(clamp(tonemap(col.x), 0, 1) * 255),
+                Math.floor(clamp(tonemap(col.y), 0, 1) * 255),
+                Math.floor(clamp(tonemap(col.z), 0, 1) * 255)
+            ]
+        }
+
+        function trace(ro, rd, depth = 0) {
+            const hit = sceneIntersect(ro, rd)
+            if (!hit) {
+                // subtle gradient sky
+                const t = 0.5 * (rd.y + 1)
+                const sky = v3(mix(0.55, 0.95, t), mix(0.65, 0.9, t), mix(0.8, 1, t))
+                return sky
+            }
+            return shade(hit, ro, rd, depth)
+        }
+
+        // ========= Rendering =========
+        let renderScale = 0.8
+        let targetMs = 33.3
+        let accumDt = 0
+        let frames = 0
+        let lastT = performance.now()
+
+        function resize() {
+            const dpr = Math.max(1, Math.min(2.5, window.devicePixelRatio || 1))
+            canvas.width = Math.floor(innerWidth * dpr)
+            canvas.height = Math.floor(innerHeight * dpr)
+        }
+        addEventListener('resize', resize, { passive: true })
+        resize()
+
+        function render() {
+            const now = performance.now()
+            const dt = now - lastT
+            lastT = now
+            accumDt += dt
+            frames++
+            if (accumDt >= 500) {
+                const fps = Math.round(frames * 1000 / accumDt)
+                document.getElementById('fps').textContent = fps
+                // dynamic scale to hold ~30fps
+                if (fps < 28) renderScale = Math.max(0.4, renderScale - 0.05)
+                else if (fps > 40) renderScale = Math.min(1.0, renderScale + 0.05)
+                document.getElementById('scale').textContent = renderScale.toFixed(2)
+                accumDt = 0
+                frames = 0
+            }
+            document.getElementById('fov').textContent = Math.round(camera.fovDeg) + '°'
+            document.getElementById('cam').textContent =
+                `${camera.pos.x.toFixed(2)}, ${camera.pos.y.toFixed(2)}, ${camera.pos.z.toFixed(2)}`
+
+            const w = Math.floor(canvas.width * renderScale)
+            const h = Math.floor(canvas.height * renderScale)
+            const img = ctx.createImageData(w, h)
+            const data = img.data
+
+            const aspect = w / h
+            const fov = camera.fovDeg * Math.PI / 180
+            const scale = Math.tan(fov * 0.5)
+            const { forward, right, up } = camera.basis
+
+            // jittered AA (2 samples) for edges (cheap)
+            const samples = 2
+            let idx = 0
+            for (let y = 0; y < h; y++) {
+                for (let x = 0; x < w; x++) {
+                    let col = v3(0, 0, 0)
+                    for (let s = 0; s < samples; s++) {
+                        const jx = (s & 1) ? 0.25 : -0.25
+                        const jy = (s & 1) ? -0.25 : 0.25
+                        const ndcX = ((x + 0.5 + jx) / w * 2 - 1) * aspect * scale
+                        const ndcY = (1 - (y + 0.5 + jy) / h * 2) * scale
+                        let rd = norm(add(add(mul(right, ndcX), mul(up, ndcY)), forward))
+                        const ro = camera.pos
+                        const c = trace(ro, rd, 0)
+                        col = add(col, c)
+                    }
+                    col = mul(col, 1 / samples)
+                    const rgb = toRGB(col)
+                    data[idx++] = rgb[0]
+                    data[idx++] = rgb[1]
+                    data[idx++] = rgb[2]
+                    data[idx++] = 255
+                }
+            }
+            // draw scaled
+            ctx.putImageData(img, 0, 0)
+            if (renderScale !== 1) {
+                // upscale to full canvas using drawImage for free filtering
+                const tmp = document.createElement('canvas')
+                tmp.width = img.width
+                tmp.height = img.height
+                tmp.getContext('2d').putImageData(img, 0, 0)
+                ctx.drawImage(tmp, 0, 0, canvas.width, canvas.height)
+            }
+            requestAnimationFrame(render)
+        }
+        requestAnimationFrame(render)
+
+        // ========= Touch + Mouse Controls =========
+        let oneDown = false
+        let last1 = null
+        let twoDown = false
+        let last2 = null
+        let lastPinch = 0
+        let lastAvgY = 0
+
+        function onPointerDown(e) {
+            e.preventDefault()
+            if (e.touches && e.touches.length) {
+                if (e.touches.length === 1) {
+                    oneDown = true
+                    last1 = { x: e.touches[0].clientX, y: e.touches[0].clientY }
+                } else if (e.touches.length === 2) {
+                    twoDown = true
+                    const [t0, t1] = e.touches
+                    last2 = [
+                        { x: t0.clientX, y: t0.clientY },
+                        { x: t1.clientX, y: t1.clientY }
+                    ]
+                    lastPinch = dist(last2[0], last2[1])
+                    lastAvgY = (last2[0].y + last2[1].y) * 0.5
+                }
+            } else {
+                oneDown = true
+                last1 = { x: e.clientX, y: e.clientY }
+            }
+        }
+
+        let lastTapTime = 0
+        function onPointerUp(e) {
+            e.preventDefault()
+            if (e.changedTouches && e.changedTouches.length && e.touches) {
+                if (e.touches.length === 0) {
+                    oneDown = false
+                    twoDown = false
+                    // double-tap to reset
+                    const t = performance.now()
+                    if (t - lastTapTime < 300) resetView()
+                    lastTapTime = t
+                } else if (e.touches.length === 1) {
+                    twoDown = false
+                    oneDown = true
+                    last1 = { x: e.touches[0].clientX, y: e.touches[0].clientY }
+                }
+            } else {
+                oneDown = false
+                const t = performance.now()
+                if (t - lastTapTime < 300) resetView()
+                lastTapTime = t
+            }
+        }
+
+        function onPointerMove(e) {
+            e.preventDefault()
+            if (e.touches && e.touches.length) {
+                if (e.touches.length === 1 && oneDown) {
+                    const p = { x: e.touches[0].clientX, y: e.touches[0].clientY }
+                    lookDelta(p.x - last1.x, p.y - last1.y)
+                    last1 = p
+                } else if (e.touches.length === 2) {
+                    const [t0, t1] = e.touches
+                    const p0 = { x: t0.clientX, y: t0.clientY }
+                    const p1 = { x: t1.clientX, y: t1.clientY }
+                    const pinch = dist(p0, p1)
+                    const avgY = (p0.y + p1.y) * 0.5
+                    const dPinch = pinch - lastPinch
+                    const dAvgY = avgY - lastAvgY
+                    // pinch -> FOV
+                    camera.fovDeg = clamp(camera.fovDeg - dPinch * 0.05, 35, 95)
+                    // vertical two-finger drag -> dolly along forward
+                    const speed = 0.01 * Math.hypot(innerWidth, innerHeight)
+                    const dolly = -dAvgY * 0.004 * speed
+                    const dir = camera.basis.forward
+                    camera.pos = add(camera.pos, mul(dir, dolly))
+                    lastPinch = pinch
+                    lastAvgY = avgY
+                }
+            } else if (oneDown) {
+                const p = { x: e.clientX, y: e.clientY }
+                lookDelta(p.x - last1.x, p.y - last1.y)
+                last1 = p
+            }
+        }
+
+        function lookDelta(dx, dy) {
+            const sens = 0.003
+            camera.yaw += dx * sens
+            camera.pitch = clamp(camera.pitch + dy * sens, -Math.PI / 2 + 0.01, Math.PI / 2 - 0.01)
+        }
+
+        function resetView() {
+            camera.pos = v3(0, 1.2, 4)
+            camera.yaw = 0
+            camera.pitch = 0
+            camera.fovDeg = 65
+        }
+
+        function dist(a, b) {
+            const dx = a.x - b.x, dy = a.y - b.y
+            return Math.hypot(dx, dy)
+        }
+
+        canvas.addEventListener('touchstart', onPointerDown, { passive: false })
+        canvas.addEventListener('touchend', onPointerUp, { passive: false })
+        canvas.addEventListener('touchcancel', onPointerUp, { passive: false })
+        canvas.addEventListener('touchmove', onPointerMove, { passive: false })
+        canvas.addEventListener('mousedown', onPointerDown)
+        canvas.addEventListener('mouseup', onPointerUp)
+        canvas.addEventListener('mousemove', onPointerMove)
+        canvas.addEventListener('dblclick', e => { e.preventDefault(); resetView() })
+
+        // ========= Extras: subtle sphere motion to show dynamics =========
+        let t0 = performance.now()
+        function animateScene() {
+            const t = performance.now() * 0.001
+            const dt = t - t0
+            t0 = t
+            spheres[0].c.z = -1 + Math.sin(t * 0.8) * 0.4
+            spheres[1].c.x = 1.3 + Math.cos(t * 0.6) * 0.5
+            spheres[2].c.y = 0.6 + Math.abs(Math.sin(t * 0.9)) * 0.15
+            requestAnimationFrame(animateScene)
+        }
+        animateScene()
+
+    </script>
+</body>
+
+</html>
